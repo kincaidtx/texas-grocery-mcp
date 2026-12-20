@@ -12,6 +12,7 @@ import httpx
 import structlog
 
 from texas_grocery_mcp.auth.session import get_httpx_cookies, is_authenticated
+from texas_grocery_mcp.auth.user_agent import FALLBACK_USER_AGENT, saved_user_agent
 from texas_grocery_mcp.clients.persisted_queries import PersistedQueryManager
 from texas_grocery_mcp.models import (
     Coupon,
@@ -108,12 +109,9 @@ class HEBGraphQLClient:
     """
 
     # Standard headers for browser-like requests
+    # User-Agent is filled in per instance from the last browser session (see __init__).
     _BROWSER_HEADERS = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": FALLBACK_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
         "Origin": "https://www.heb.com",
@@ -127,6 +125,10 @@ class HEBGraphQLClient:
         self._client: httpx.AsyncClient | None = None
         self._auth_client: httpx.AsyncClient | None = None
         self._build_id: str | None = None
+
+        # Send the same User-Agent the session's browser used, or H-E-B's bot filter may
+        # reject requests carrying that session's reese84 token.
+        self._BROWSER_HEADERS = {**type(self)._BROWSER_HEADERS, "User-Agent": saved_user_agent()}
 
         # Persisted query hash manager with auto-discovery
         self._pq_manager = PersistedQueryManager(seed_hashes=PERSISTED_QUERIES)
