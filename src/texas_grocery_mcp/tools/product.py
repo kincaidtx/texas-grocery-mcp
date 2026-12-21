@@ -116,6 +116,7 @@ async def product_search(
                 "image_url": p.image_url,
                 "aisle": p.aisle,
                 "section": p.section,
+                "category": p.category,
             })
 
         if field_set == "all":

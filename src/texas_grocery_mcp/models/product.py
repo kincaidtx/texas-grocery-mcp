@@ -196,6 +196,9 @@ class Product(BaseModel):
     image_url: str | None = Field(default=None, description="Product image URL")
     aisle: str | None = Field(default=None, description="Store aisle number")
     section: str | None = Field(default=None, description="Store section")
+    category: str | None = Field(
+        default=None, description="H-E-B's category path, e.g. 'Beverages/Tea'"
+    )
     has_coupon: bool = Field(default=False, description="Coupon available for this product")
 
     # Extended fields (optional)

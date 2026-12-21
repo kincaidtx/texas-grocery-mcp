@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Product search results include `category`, H-E-B's category path (e.g. `Beverages/Tea`), in the standard field set.
 - Coupon search: send the keyword as `text`, the parameter heb.com's own search uses. `searchTerm` was ignored, so every search returned the same first coupons of all ~900.
 - Cart, coupon and store calls no longer fail when HEB rotates its persisted query
   hashes. Each browser session refresh records the hashes heb.com's own pages send,

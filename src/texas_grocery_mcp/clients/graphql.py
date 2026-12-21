@@ -1745,6 +1745,9 @@ class HEBGraphQLClient:
         # Extract coupon flag
         has_coupon = item.get("showCouponFlag", False)
 
+        # H-E-B's category path, e.g. "Beverages/Tea"
+        category = item.get("fullCategoryHierarchy") or None
+
         return Product(
             sku=sku_id or product_id,
             product_id=product_id,  # Store product ID separately for cart operations
@@ -1756,6 +1759,7 @@ class HEBGraphQLClient:
             price_per_unit=price_per_unit,
             image_url=image_url,
             aisle=aisle,
+            category=category,
             on_sale=on_sale,
             original_price=original_price,
             has_coupon=has_coupon,

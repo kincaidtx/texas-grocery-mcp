@@ -662,3 +662,18 @@ async def test_search_stores_reports_failure_not_no_stores(client):
     assert result.count == 0
     assert result.error.startswith("Store search failed")
     assert "No HEB stores found" not in result.error
+
+
+def test_ssr_product_keeps_category_path(client):
+    item = {
+        "__typename": "Product",
+        "id": "11817512",
+        "fullDisplayName": "Snapple Apple Fruit Drink Mini 8 pk Bottles",
+        "SKUs": [{"id": "7618300911", "customerFriendlySize": "8 oz", "contextPrices": []}],
+        "inventory": {"inventoryState": "IN_STOCK"},
+        "productLocation": {"location": "Aisle 15, B11"},
+        "fullCategoryHierarchy": "Beverages/Juice",
+    }
+    product = client._parse_ssr_product_item(item)
+    assert product.category == "Beverages/Juice"
+    assert product.aisle == "Aisle 15, B11"
