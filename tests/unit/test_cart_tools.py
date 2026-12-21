@@ -64,6 +64,32 @@ async def test_cart_get_requires_auth():
 
 
 @pytest.mark.asyncio
+async def test_cart_get_reports_the_fulfillment_store():
+    """cart_get should say which store fills the order."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from texas_grocery_mcp.tools.cart import cart_get
+
+    client = MagicMock()
+    client.get_cart = AsyncMock(return_value={"cartV2": {
+        "items": [],
+        "fulfillment": {
+            "curbsideFulfillmentMode": "delivery",
+            "store": {"id": "622", "name": "Bulverde H-E-B plus!"},
+        },
+    }})
+    with (
+        patch("texas_grocery_mcp.tools.cart.is_authenticated", return_value=True),
+        patch("texas_grocery_mcp.tools.cart._get_client", return_value=client),
+    ):
+        result = await cart_get.__wrapped__()  # skip the session auto-refresh
+
+    assert result["store_id"] == "622"
+    assert result["store_name"] == "Bulverde H-E-B plus!"
+    assert result["fulfillment_mode"] == "delivery"
+
+
+@pytest.mark.asyncio
 async def test_cart_remove_requires_auth():
     """cart_remove should require authentication."""
     from texas_grocery_mcp.tools.cart import cart_remove

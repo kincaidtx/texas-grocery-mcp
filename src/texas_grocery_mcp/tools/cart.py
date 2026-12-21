@@ -436,10 +436,17 @@ async def cart_get() -> dict[str, Any]:
             if formatted_items
             else "Cart is empty"
         )
+        # The store HEB fills this order from (pickup or delivery). This is the
+        # account's real shopping store; the CURR_SESSION_STORE cookie can differ.
+        fulfillment = cart_data.get("fulfillment") or {}
+        store = fulfillment.get("store") or {}
         return {
             "items": formatted_items,
             "item_count": len(formatted_items),
             "subtotal": round(subtotal, 2),
+            "store_id": str(store["id"]) if store.get("id") is not None else None,
+            "store_name": store.get("name"),
+            "fulfillment_mode": fulfillment.get("curbsideFulfillmentMode"),
             "message": message,
         }
     except Exception as e:

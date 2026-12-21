@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Store search uses HEB's current store picker query, keeps HEB's own distances,
   and reports a failed search as a failure instead of "no stores found".
 - `clip_coupon` reports HEB's clip errors, which arrive as data, instead of success.
+- `cart_get` returns the store that fills the order (`store_id`, `store_name`,
+  `fulfillment_mode`). That's the account's real shopping store; the
+  `CURR_SESSION_STORE` cookie behind `session_status` can name a different one.
 - Malformed cached hashes are ignored, and tests no longer write to the real
   `~/.texas-grocery-mcp` hash cache.
 
