@@ -604,6 +604,39 @@ async def test_clip_coupon_empty_result_is_not_success(client):
     assert result["error"] is True
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_coupon_search_sends_text_param(client):
+    """heb.com's coupon search box sends `text`. `searchTerm` is ignored and returns
+    every coupon."""
+    import json
+
+    import httpx
+
+    next_data = {"props": {"pageProps": {
+        "couponData": [{"id": 7, "shortDescription": "$2 off", "description": "$2 off Dr Pepper"}],
+        "pagination": {"totalCoupons": 1},
+    }}}
+    html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(next_data)
+        + "</script>"
+    )
+    route = respx.get("https://www.heb.com/digital-coupon/coupon-selection/all-coupons").mock(
+        return_value=Response(200, text=html)
+    )
+    auth = httpx.AsyncClient()
+    client._get_authenticated_client = lambda: _async_value(auth)
+    try:
+        result = await client.get_coupons(search_query="Dr Pepper")
+    finally:
+        await auth.aclose()
+    params = route.calls.last.request.url.params
+    assert params.get("text") == "Dr Pepper"
+    assert "searchTerm" not in params
+    assert result.total == 1
+
+
 # ─── Store Search Failure ──────────────────────────────────────────────────────
 
 

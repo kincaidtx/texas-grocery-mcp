@@ -1973,7 +1973,8 @@ class HEBGraphQLClient:
         params = {}
 
         if search_query:
-            params["searchTerm"] = search_query
+            # heb.com's own coupon search box sends `text`; `searchTerm` is ignored.
+            params["text"] = search_query
         if category_id:
             params["productCategories"] = str(category_id)
 
