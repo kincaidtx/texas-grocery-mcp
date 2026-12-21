@@ -18,6 +18,10 @@ from typing import Any, Literal, TypedDict
 import structlog
 
 from texas_grocery_mcp.auth.user_agent import matching_user_agent
+from texas_grocery_mcp.clients.persisted_queries import (
+    record_persisted_queries,
+    save_recorded_queries,
+)
 
 logger = structlog.get_logger()
 
@@ -340,6 +344,7 @@ async def refresh_session_with_browser(
                         user_agent=matching_user_agent(browser),
                         storage_state=storage_state,
                     )
+                    record_persisted_queries(context)
 
                     page = await context.new_page()
                     logger.info("Navigating to HEB.com...")
@@ -374,6 +379,7 @@ async def refresh_session_with_browser(
                     logger.info("Saving session state", auth_path=str(auth_path))
                     auth_path.parent.mkdir(parents=True, exist_ok=True)
                     await context.storage_state(path=str(auth_path))
+                    save_recorded_queries(context)
 
                     # Ensure secure permissions on auth file
                     from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions
@@ -451,6 +457,7 @@ async def refresh_session_with_browser(
                 user_agent=matching_user_agent(browser),
                 storage_state=storage_state,
             )
+            record_persisted_queries(context)
             page = await context.new_page()
 
             # Step 1: Try homepage refresh (may succeed without login)
@@ -516,6 +523,7 @@ async def refresh_session_with_browser(
                 logger.info("Saving session state", auth_path=str(auth_path))
                 auth_path.parent.mkdir(parents=True, exist_ok=True)
                 await context.storage_state(path=str(auth_path))
+                save_recorded_queries(context)
 
                 # Ensure secure permissions on auth file
                 from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions
@@ -831,6 +839,7 @@ async def auto_login_with_credentials(
             context = await browser.new_context(
                 user_agent=matching_user_agent(browser),
             )
+            record_persisted_queries(context)
 
             page = await context.new_page()
 
@@ -1573,6 +1582,7 @@ async def _complete_login(
         # Save session
         auth_path.parent.mkdir(parents=True, exist_ok=True)
         await context.storage_state(path=str(auth_path))
+        save_recorded_queries(context)
 
         # Ensure secure permissions on auth file
         from texas_grocery_mcp.utils.secure_file import ensure_secure_permissions

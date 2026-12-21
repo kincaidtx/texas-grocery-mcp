@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Cart, coupon and store calls no longer fail when HEB rotates its persisted query
+  hashes. Each browser session refresh records the hashes heb.com's own pages send,
+  and a stale hash falls back to sending the query text (HEB accepts plain queries).
+  The query text lives in `clients/queries.py`, generated from heb.com's scripts by
+  `scripts/update_queries.py`. This replaces bundle hash scanning, which can't work:
+  heb.com computes the hashes in the browser, so its scripts don't contain them.
+- Store search uses HEB's current store picker query, keeps HEB's own distances,
+  and reports a failed search as a failure instead of "no stores found".
+- `clip_coupon` reports HEB's clip errors, which arrive as data, instead of success.
+- Malformed cached hashes are ignored, and tests no longer write to the real
+  `~/.texas-grocery-mcp` hash cache.
+
 ## [0.1.2] - 2026-02-02
 
 ### Changed

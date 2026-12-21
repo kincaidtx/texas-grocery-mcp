@@ -222,12 +222,9 @@ async def test_persisted_query_not_found_error(client):
 
     from texas_grocery_mcp.clients.graphql import PersistedQueryNotFoundError
 
-    # Test the underlying method directly
+    # alertEntryPoint has no query text to fall back on
     with pytest.raises(PersistedQueryNotFoundError):
-        await client._execute_persisted_query(
-            "typeaheadContent",
-            {"term": "test", "searchMode": "MAIN_SEARCH"},
-        )
+        await client._execute_persisted_query("alertEntryPoint", {})
 
 
 def test_known_stores_exist():
@@ -551,3 +548,84 @@ async def test_select_store_handles_invalid_store_id():
         # Should report INVALID_STORE_ID error
         assert result.get("error") is True
         assert result.get("code") == "INVALID_STORE_ID"
+
+
+# ─── Coupon Clip Results ───────────────────────────────────────────────────────
+
+
+async def _clip_with_response(client, body):
+    import httpx
+
+    respx.post("https://www.heb.com/graphql").mock(return_value=Response(200, json=body))
+    auth = httpx.AsyncClient()
+    client._get_authenticated_client = lambda: _async_value(auth)
+    try:
+        return await client.clip_coupon(123)
+    finally:
+        await auth.aclose()
+
+
+async def _async_value(value):
+    return value
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_clip_coupon_success(client):
+    body = {"data": {"clip": {"id": 123, "clippedStatus": "CLIPPED"}}}
+    result = await _clip_with_response(client, body)
+    assert result["success"] is True
+    assert result["clipped_status"] == "CLIPPED"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_clip_coupon_error_returned_as_data(client):
+    """HEB returns a failed clip as a Savings*Error in data, not a GraphQL error."""
+    body = {"data": {"clip": {"code": "INVALID_COUPON", "message": "Coupon is not valid"}}}
+    result = await _clip_with_response(client, body)
+    assert result["error"] is True
+    assert result["code"] == "CLIP_FAILED"
+    assert result["message"] == "Coupon is not valid"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_clip_coupon_already_clipped(client):
+    body = {"data": {"clip": {"code": "ALREADY_CLIPPED", "message": "Already clipped"}}}
+    result = await _clip_with_response(client, body)
+    assert result["code"] == "ALREADY_CLIPPED"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_clip_coupon_empty_result_is_not_success(client):
+    result = await _clip_with_response(client, {"data": {"clip": None}})
+    assert result["error"] is True
+
+
+# ─── Store Search Failure ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_search_stores_reports_failure_not_no_stores(client):
+    """When every search request fails, say so instead of 'no stores found'."""
+    from unittest.mock import AsyncMock, patch
+
+    from texas_grocery_mcp.services.geocoding import GeocodingResult
+
+    geo = GeocodingResult(
+        latitude=29.8, longitude=-98.4, city="Spring Branch", state="TX",
+        postcode="78132", display_name="78132, TX, USA",
+    )
+    respx.post("https://www.heb.com/graphql").mock(return_value=Response(503, text="down"))
+    with patch(
+        "texas_grocery_mcp.clients.graphql.GeocodingService.geocode",
+        new=AsyncMock(return_value=geo),
+    ):
+        result = await client.search_stores("78132")
+
+    assert result.count == 0
+    assert result.error.startswith("Store search failed")
+    assert "No HEB stores found" not in result.error

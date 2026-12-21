@@ -14,6 +14,7 @@ import structlog
 from texas_grocery_mcp.auth.session import get_httpx_cookies, is_authenticated
 from texas_grocery_mcp.auth.user_agent import FALLBACK_USER_AGENT, saved_user_agent
 from texas_grocery_mcp.clients.persisted_queries import PersistedQueryManager
+from texas_grocery_mcp.clients.queries import QUERY_TEXT
 from texas_grocery_mcp.models import (
     Coupon,
     CouponCategory,
@@ -55,6 +56,30 @@ class PersistedQueryNotFoundError(Exception):
     """Raised when a persisted query hash is not found on the server."""
 
     pass
+
+
+_STALE_HASH_CODES = {"PERSISTED_QUERY_NOT_FOUND", "MISSING_QUERY_STRING"}
+
+
+def _is_stale_hash_response(body: Any) -> bool:
+    """Whether a GraphQL response says the persisted query hash wasn't recognized."""
+    if not isinstance(body, dict):
+        return False
+    for error in body.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        code = (error.get("extensions") or {}).get("code")
+        if code in _STALE_HASH_CODES or "PersistedQueryNotFound" in str(error.get("message")):
+            return True
+    return False
+
+
+def _document_name(text: str) -> str:
+    """Name of the first operation in a GraphQL document."""
+    match = re.search(r"^\s*(?:query|mutation)\s+(\w+)", text, re.M)
+    if not match:
+        raise ValueError("GraphQL document has no named operation")
+    return match.group(1)
 
 
 # Persisted Query Hashes (discovered via reverse engineering)
@@ -258,92 +283,109 @@ class HEBGraphQLClient:
         )
         raise RuntimeError("Could not extract Next.js build ID from HEB homepage")
 
+    async def _post_graphql(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+    ) -> Any:
+        """POST one GraphQL request and return the decoded body.
+
+        A 400 with a GraphQL error body is returned like any other response, so
+        callers can tell a stale hash or a rejected query from a transport failure.
+        """
+        response = await client.post(
+            self.base_url,
+            json=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        if response.status_code == 400:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("errors"):
+                return body
+        response.raise_for_status()
+        return response.json()
+
+    async def _send_operation(
+        self,
+        client: httpx.AsyncClient,
+        operation_name: str,
+        variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run an operation and return its ``data``.
+
+        Sends the persisted query hash recorded from HEB's site, as the site
+        does. If the server doesn't recognize it, marks it stale and sends the
+        query text from ``queries.py`` instead.
+
+        Raises:
+            GraphQLError: If GraphQL returns errors
+            PersistedQueryNotFoundError: If the hash is stale and there is no query text
+        """
+        if operation_name not in PERSISTED_QUERIES and operation_name not in QUERY_TEXT:
+            raise ValueError(f"Unknown operation: {operation_name}")
+
+        body: Any = None
+        hash_value = self._pq_manager.get_hash(operation_name)
+        if hash_value:
+            body = await self._post_graphql(
+                client,
+                {
+                    "operationName": operation_name,
+                    "variables": variables,
+                    "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash_value}},
+                },
+            )
+            if _is_stale_hash_response(body):
+                self._pq_manager.mark_stale(operation_name)
+                body = None
+
+        if body is None:
+            text = QUERY_TEXT.get(operation_name)
+            if not text:
+                raise PersistedQueryNotFoundError(
+                    f"Persisted query hash for '{operation_name}' is no longer valid "
+                    "and there is no query text to send instead"
+                )
+            logger.info("Sending query text", operation=operation_name)
+            body = await self._post_graphql(
+                client,
+                {"operationName": _document_name(text), "query": text, "variables": variables},
+            )
+
+        if not isinstance(body, dict):
+            return {}
+        if body.get("errors"):
+            raise GraphQLError(body["errors"])
+        data = body.get("data")
+        return cast(dict[str, Any], data) if isinstance(data, dict) else {}
+
     @with_retry(config=RetryConfig(max_attempts=3, base_delay=1.0))
     async def _execute_persisted_query(
         self,
         operation_name: str,
         variables: dict[str, Any],
     ) -> dict[str, Any]:
-        """Execute a persisted GraphQL query.
-
-        Uses the PersistedQueryManager for hash lookup. If the server
-        returns PersistedQueryNotFound, automatically discovers fresh
-        hashes from HEB's JS bundles and retries once.
-
-        Args:
-            operation_name: The name of the persisted operation
-            variables: Query variables
-
-        Returns:
-            Response data
+        """Execute a GraphQL operation without session cookies.
 
         Raises:
             GraphQLError: If GraphQL returns errors
-            PersistedQueryNotFoundError: If the hash is not recognized after retry
+            PersistedQueryNotFoundError: If the hash is stale and there is no query text
             CircuitBreakerOpenError: If circuit is open
         """
         async with self._graphql_throttler:
             self.circuit_breaker.check()
-
-            if operation_name not in PERSISTED_QUERIES:
-                raise ValueError(f"Unknown operation: {operation_name}")
-
             client = await self._get_client()
-
-            hash_value = self._pq_manager.get_hash(operation_name)
-            if not hash_value:
-                raise ValueError(f"No hash available for operation: {operation_name}")
-
-            payload = {
-                "operationName": operation_name,
-                "variables": variables,
-                "extensions": {
-                    "persistedQuery": {
-                        "version": 1,
-                        "sha256Hash": hash_value,
-                    }
-                },
-            }
-
             try:
-                response = await client.post(self.base_url, json=payload)
-                response.raise_for_status()
-
-                data: Any = response.json()
-
-                # Check for persisted query errors
-                if "errors" in data:
-                    for error in data["errors"]:
-                        if "PersistedQueryNotFound" in str(error):
-                            # Try auto-discovery and retry
-                            retry_result = await self._handle_stale_hash(
-                                client, operation_name, variables
-                            )
-                            if retry_result is not None:
-                                return retry_result
-                            raise PersistedQueryNotFoundError(
-                                f"Persisted query hash for '{operation_name}' is no longer valid "
-                                f"and auto-discovery failed"
-                            )
-
-                    raise GraphQLError(data["errors"])
-
-                self.circuit_breaker.record_success()
-
-                if isinstance(data, dict):
-                    payload_data = data.get("data")
-                    if isinstance(payload_data, dict):
-                        return cast(dict[str, Any], payload_data)
-                return {}
-
-            except (httpx.HTTPError, GraphQLError) as e:
+                data = await self._send_operation(client, operation_name, variables)
+            except (httpx.HTTPError, GraphQLError, PersistedQueryNotFoundError) as e:
                 self.circuit_breaker.record_failure()
-                logger.error(
-                    "Persisted query failed",
-                    operation=operation_name,
-                    error=str(e),
-                )
+                logger.error("Persisted query failed", operation=operation_name, error=str(e))
                 raise
+            self.circuit_breaker.record_success()
+            return data
 
     @with_retry(config=RetryConfig(max_attempts=3, base_delay=1.0))
     async def _fetch_nextjs_data(
@@ -449,6 +491,7 @@ class HEBGraphQLClient:
 
         # Step 3: Try each query variation until we get results
         stores: list[Store] = []
+        last_error: str | None = None
         for query in query_variations:
             try:
                 result_stores = await self._execute_store_search(query, radius_miles)
@@ -472,13 +515,19 @@ class HEBGraphQLClient:
                     query=query,
                     error=str(e),
                 )
+                last_error = str(e) or type(e).__name__
                 attempts.append(SearchAttempt(query=query, result="error"))
                 continue
 
-        # Step 4: Calculate distances from geocoded point and sort
+        # Step 4: Fill in distances HEB didn't send (from the geocoded point) and sort.
+        # HEB's own distanceMiles is kept: it matches what heb.com shows.
         if stores and geocoding_result:
             for store in stores:
-                if store.latitude is not None and store.longitude is not None:
+                if (
+                    store.distance_miles is None
+                    and store.latitude is not None
+                    and store.longitude is not None
+                ):
                     store.distance_miles = GeocodingService.haversine_miles(
                         geocoding_result.latitude,
                         geocoding_result.longitude,
@@ -498,7 +547,14 @@ class HEBGraphQLClient:
         error: str | None = None
         suggestions: list[str] = []
 
-        if not stores:
+        searched = any(a.result != "error" for a in attempts)
+        if not stores and attempts and not searched:
+            error = f"Store search failed: {last_error}"
+            suggestions = [
+                "Run session_refresh, then try again",
+                "Check that heb.com loads in a browser",
+            ]
+        elif not stores:
             if not geocoding_result:
                 error = f"Couldn't locate '{address}'. Try a zip code or street address."
                 suggestions = [
@@ -547,6 +603,7 @@ class HEBGraphQLClient:
                 "radius": radius_miles,
                 "fulfillmentChannels": [],
                 "includeEcommInactive": False,
+                "includeStoreFulfillments": True,
                 "retailFormatCodes": ["P", "NP"],
             },
         )
@@ -1819,180 +1876,18 @@ class HEBGraphQLClient:
         operation_name: str,
         variables: dict[str, Any],
     ) -> dict[str, Any]:
-        """Execute a persisted GraphQL query with a specific client.
-
-        Uses the PersistedQueryManager for hash lookup. If the server
-        returns PersistedQueryNotFound, auto-discovers fresh hashes and
-        retries once.
-
-        Args:
-            client: httpx client to use (may have cookies)
-            operation_name: The name of the persisted operation
-            variables: Query variables
-
-        Returns:
-            Response data
-        """
+        """Execute a GraphQL operation with a specific client (may have cookies)."""
         self.circuit_breaker.check()
-
-        if operation_name not in PERSISTED_QUERIES:
-            raise ValueError(f"Unknown operation: {operation_name}")
-
-        hash_value = self._pq_manager.get_hash(operation_name)
-        if not hash_value:
-            raise ValueError(f"No hash available for operation: {operation_name}")
-
-        payload = {
-            "operationName": operation_name,
-            "variables": variables,
-            "extensions": {
-                "persistedQuery": {
-                    "version": 1,
-                    "sha256Hash": hash_value,
-                }
-            },
-        }
-
         try:
-            response = await client.post(
-                self.base_url,
-                json=payload,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-            )
-            response.raise_for_status()
-
-            data: Any = response.json()
-
-            if "errors" in data:
-                for error in data["errors"]:
-                    if "PersistedQueryNotFound" in str(error):
-                        # Try auto-discovery and retry
-                        retry_result = await self._handle_stale_hash(
-                            client, operation_name, variables
-                        )
-                        if retry_result is not None:
-                            return retry_result
-                        raise PersistedQueryNotFoundError(
-                            f"Persisted query hash for '{operation_name}' is no longer valid "
-                            f"and auto-discovery failed"
-                        )
-                raise GraphQLError(data["errors"])
-
-            self.circuit_breaker.record_success()
-
-            if isinstance(data, dict):
-                payload_data = data.get("data")
-                if isinstance(payload_data, dict):
-                    return cast(dict[str, Any], payload_data)
-            return {}
-
-        except (httpx.HTTPError, GraphQLError) as e:
+            data = await self._send_operation(client, operation_name, variables)
+        except (httpx.HTTPError, GraphQLError, PersistedQueryNotFoundError) as e:
             self.circuit_breaker.record_failure()
             logger.error(
-                "Persisted query with client failed",
-                operation=operation_name,
-                error=str(e),
+                "Persisted query with client failed", operation=operation_name, error=str(e)
             )
             raise
-
-    async def _handle_stale_hash(
-        self,
-        client: httpx.AsyncClient,
-        operation_name: str,
-        variables: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Handle a stale persisted query hash by auto-discovering fresh ones.
-
-        Called when the server returns PersistedQueryNotFound. Attempts to
-        discover current hashes from HEB's JS bundles, then retries the
-        query with the fresh hash.
-
-        Args:
-            client: The httpx client to use for discovery and retry
-            operation_name: The operation that failed
-            variables: The original query variables
-
-        Returns:
-            Response data if retry succeeds, None if discovery fails
-        """
-        logger.info(
-            "Persisted query hash stale for '%s', attempting auto-discovery...",
-            operation_name,
-        )
-
-        try:
-            # Prefer authenticated client for discovery (bypasses WAF)
-            discover_client = await self._get_authenticated_client()
-            if not discover_client:
-                discover_client = client
-
-            discovered = await self._pq_manager.auto_discover(discover_client)
-            if not discovered:
-                logger.warning(
-                    "Auto-discovery found no hashes for '%s'", operation_name
-                )
-                return None
-
-            new_hash = self._pq_manager.get_hash(operation_name)
-            if not new_hash:
-                logger.warning(
-                    "Auto-discovery didn't find hash for '%s'", operation_name
-                )
-                return None
-
-            logger.info(
-                "Retrying '%s' with fresh hash: %s...",
-                operation_name,
-                new_hash[:16],
-            )
-
-            # Retry with the fresh hash
-            retry_payload = {
-                "operationName": operation_name,
-                "variables": variables,
-                "extensions": {
-                    "persistedQuery": {
-                        "version": 1,
-                        "sha256Hash": new_hash,
-                    }
-                },
-            }
-
-            response = await client.post(
-                self.base_url,
-                json=retry_payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-            )
-            response.raise_for_status()
-
-            retry_data: Any = response.json()
-
-            if "errors" in retry_data:
-                logger.error(
-                    "Retry still failed for '%s': %s",
-                    operation_name,
-                    retry_data["errors"],
-                )
-                return None
-
-            self.circuit_breaker.record_success()
-
-            if isinstance(retry_data, dict):
-                payload_data = retry_data.get("data")
-                if isinstance(payload_data, dict):
-                    return cast(dict[str, Any], payload_data)
-            return {}
-
-        except Exception as e:
-            logger.error(
-                "Auto-discovery retry failed for '%s': %s",
-                operation_name,
-                str(e),
-            )
-            return None
+        self.circuit_breaker.record_success()
+        return data
 
     def get_status(self) -> dict[str, Any]:
         """Get client status for health checks."""
@@ -2246,20 +2141,26 @@ class HEBGraphQLClient:
                 },
             )
 
-            # Check if the mutation succeeded
-            clip_result = result.get("clipCoupon", {})
-            if clip_result:
+            # A failed clip comes back as data (a Savings*Error with code and
+            # message), not as a GraphQL error.
+            clip_result = result.get("clip") or result.get("clipCoupon") or {}
+            if isinstance(clip_result, dict) and clip_result.get("id") is not None:
                 return {
                     "success": True,
                     "coupon_id": coupon_id,
+                    "clipped_status": clip_result.get("clippedStatus"),
                     "message": "Coupon clipped successfully!",
                 }
-            else:
-                return {
-                    "success": True,
-                    "coupon_id": coupon_id,
-                    "message": "Coupon clipped.",
-                }
+            detail = clip_result if isinstance(clip_result, dict) else {}
+            message = str(detail.get("message") or "HEB did not confirm the clip")
+            code = str(detail.get("code") or "")
+            already = "already" in message.lower() or "ALREADY" in code.upper()
+            return {
+                "error": True,
+                "code": "ALREADY_CLIPPED" if already else "CLIP_FAILED",
+                "message": message,
+                "coupon_id": coupon_id,
+            }
 
         except GraphQLError as e:
             error_msg = str(e)

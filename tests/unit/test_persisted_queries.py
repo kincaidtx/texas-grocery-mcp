@@ -1,33 +1,33 @@
-"""Tests for the PersistedQueryManager.
+"""Tests for persisted query hashes and the query text fallback.
 
 Tests verify:
-1. Seed hashes are used by default
-2. Discovered hashes override seeds
-3. Hash discovery from JS bundles works correctly
-4. Cache persistence to disk works
-5. Integration: stale hash triggers discovery and retry
+1. Seed hashes are used by default and recorded hashes override them
+2. Cache persistence, reloading and stale marking
+3. Recording hashes from a browser session's GraphQL requests
+4. Integration: a stale hash falls back to the query text
 """
 
 import json
 import time
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 import respx
 from httpx import Response
 
-from texas_grocery_mcp.clients.persisted_queries import PersistedQueryManager
-
+from texas_grocery_mcp.clients.persisted_queries import (
+    PersistedQueryManager,
+    hashes_from_request_body,
+    record_persisted_queries,
+    save_recorded_queries,
+)
 
 # ─── Fixtures ──────────────────────────────────────────────────────────────────
 
 
 SEED_HASHES = {
-    "cartEstimated": "aaa1111111111111111111111111111111111111111111111111111111111aaaa",
-    "cartItemV2": "bbb2222222222222222222222222222222222222222222222222222222222bbbb",
-    "StoreSearch": "ccc3333333333333333333333333333333333333333333333333333333333cccc",
+    "cartEstimated": "aaa111111111111111111111111111111111111111111111111111111111aaaa",
+    "cartItemV2": "bbb222222222222222222222222222222222222222222222222222222222bbbb",
+    "StoreSearch": "ccc333333333333333333333333333333333333333333333333333333333cccc",
 }
 
 
@@ -59,7 +59,7 @@ def test_get_hash_returns_none_for_unknown_operation(manager):
 
 def test_get_hash_prefers_discovered_over_seed(manager):
     """Discovered hashes should override seed hashes."""
-    fresh_hash = "ddd4444444444444444444444444444444444444444444444444444444444dddd"
+    fresh_hash = "ddd444444444444444444444444444444444444444444444444444444444dddd"
     manager.update_hash("cartEstimated", fresh_hash)
 
     assert manager.get_hash("cartEstimated") == fresh_hash
@@ -68,7 +68,7 @@ def test_get_hash_prefers_discovered_over_seed(manager):
 
 def test_all_hashes_merges_discovered_and_seed(manager):
     """all_hashes should merge discovered over seed."""
-    fresh = "eee5555555555555555555555555555555555555555555555555555555555eeee"
+    fresh = "eee555555555555555555555555555555555555555555555555555555555eeee"
     manager.update_hash("cartEstimated", fresh)
 
     merged = manager.all_hashes
@@ -82,7 +82,7 @@ def test_all_hashes_merges_discovered_and_seed(manager):
 
 def test_update_hash_persists_to_disk(manager, cache_file):
     """update_hash should save to the cache file."""
-    fresh = "fff6666666666666666666666666666666666666666666666666666666666ffff"
+    fresh = "fff666666666666666666666666666666666666666666666666666666666ffff"
     manager.update_hash("cartItemV2", fresh)
 
     assert cache_file.exists()
@@ -155,214 +155,266 @@ def test_cache_corrupt_file_is_handled(cache_file):
 # ─── JS Bundle Scanning Tests ──────────────────────────────────────────────────
 
 
-def test_scan_bundle_finds_hash_near_operation_name(manager):
-    """_scan_bundle should find hashes near known operation names."""
-    # Simulate a JS bundle snippet where the operation name is near a hash
-    js_content = '''
-    var query = {
-        operationName: "cartEstimated",
-        extensions: {
-            persistedQuery: {
-                version: 1,
-                sha256Hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            }
-        }
-    };
-    '''
-
-    discovered = {}
-    manager._scan_bundle(js_content, set(SEED_HASHES.keys()), discovered)
-
-    assert "cartEstimated" in discovered
-    assert discovered["cartEstimated"] == "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+def test_cache_ignores_malformed_hashes(cache_file):
+    """A malformed cached hash must not be sent; the seed is used instead."""
+    cache_file.write_text(json.dumps({"hashes": {"cartEstimated": "coffee" + "0" * 58}}))
+    mgr = PersistedQueryManager(seed_hashes=SEED_HASHES, cache_path=cache_file)
+    assert mgr.get_hash("cartEstimated") == SEED_HASHES["cartEstimated"]
 
 
-def test_scan_bundle_finds_hash_in_reverse_order(manager):
-    """_scan_bundle should find hashes even when hash precedes the operation name."""
-    js_content = '''
-    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    operationName: "cartItemV2"
-    '''
-
-    discovered = {}
-    manager._scan_bundle(js_content, set(SEED_HASHES.keys()), discovered)
-
-    assert "cartItemV2" in discovered
+def test_update_hashes_ignores_malformed_hashes(manager):
+    assert manager.update_hashes({"cartEstimated": "not-a-hash"}) == 0
+    assert manager.get_hash("cartEstimated") == SEED_HASHES["cartEstimated"]
 
 
-def test_scan_bundle_ignores_all_zero_hash(manager):
-    """_scan_bundle should not accept all-zero hashes."""
-    js_content = '''
-    operationName: "cartEstimated"
-    sha256Hash: "0000000000000000000000000000000000000000000000000000000000000000"
-    '''
-
-    discovered = {}
-    manager._scan_bundle(js_content, set(SEED_HASHES.keys()), discovered)
-
-    # Should not find the all-zero hash via the forward search
-    if "cartEstimated" in discovered:
-        assert discovered["cartEstimated"] != "0" * 64
+# ─── Stale Hashes ──────────────────────────────────────────────────────────────
 
 
-# ─── Auto-Discovery Integration Tests ─────────────────────────────────────────
+def test_mark_stale_hides_hash_until_a_new_one_is_recorded(manager, cache_file):
+    manager.mark_stale("cartEstimated")
+    assert manager.get_hash("cartEstimated") is None
+    assert manager.get_hash("cartItemV2") == SEED_HASHES["cartItemV2"]
+
+    # Persisted: a new manager also skips it
+    again = PersistedQueryManager(seed_hashes=SEED_HASHES, cache_path=cache_file)
+    assert again.get_hash("cartEstimated") is None
+
+    manager.update_hash("cartEstimated", "4" * 64)
+    assert manager.get_hash("cartEstimated") == "4" * 64
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_auto_discover_from_homepage(manager):
-    """auto_discover should fetch homepage, find JS bundles, and extract hashes."""
-    fresh_hash = "deadbeef" * 8  # 64 chars
+def test_manager_reloads_when_cache_file_changes(manager, cache_file):
+    """Hashes saved by a session refresh reach a manager created earlier."""
+    assert manager.get_hash("cartEstimated") == SEED_HASHES["cartEstimated"]
 
-    # Mock homepage with JS bundle reference
-    homepage_html = (
-        '<html><head>'
-        '<script src="/_next/static/chunks/app-layout-abc123.js"></script>'
-        '<script src="/_next/static/chunks/cart-page-def456.js"></script>'
-        '</head><body>Hello</body></html>'
-    )
+    other = PersistedQueryManager(seed_hashes=SEED_HASHES, cache_path=cache_file)
+    other.update_hash("cartEstimated", "5" * 64)
 
-    # Mock JS bundle with operation name + hash
-    js_bundle = (
-        'var q = { operationName: "cartEstimated", '
-        'extensions: { persistedQuery: { sha256Hash: "'
-        + fresh_hash
-        + '" } } };'
-    )
-
-    respx.get(host="www.heb.com", path="/").mock(
-        return_value=Response(200, text=homepage_html)
-    )
-    # Mock specific JS bundle URLs
-    respx.get(host="www.heb.com", path="/_next/static/chunks/app-layout-abc123.js").mock(
-        return_value=Response(200, text=js_bundle)
-    )
-    respx.get(host="www.heb.com", path="/_next/static/chunks/cart-page-def456.js").mock(
-        return_value=Response(200, text=js_bundle)
-    )
-
-    async with httpx.AsyncClient() as client:
-        discovered = await manager.auto_discover(client)
-
-    assert "cartEstimated" in discovered
-    assert discovered["cartEstimated"] == fresh_hash
-    # Manager should now return the fresh hash
-    assert manager.get_hash("cartEstimated") == fresh_hash
+    assert manager.get_hash("cartEstimated") == "5" * 64
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_auto_discover_handles_waf_block(manager):
-    """auto_discover should return empty dict when WAF blocks."""
-    waf_block = json.dumps({
-        "errorCode": "15",
-        "description": "Blocked by WAF",
-    })
-
-    respx.get(host="www.heb.com", path="/").mock(
-        return_value=Response(401, text=waf_block)
-    )
-
-    async with httpx.AsyncClient() as client:
-        discovered = await manager.auto_discover(client)
-
-    assert discovered == {}
+# ─── Recording From a Browser Session ──────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_auto_discover_handles_no_js_bundles(manager):
-    """auto_discover should return empty dict when no JS bundles found."""
-    respx.get(host="www.heb.com", path="/").mock(
-        return_value=Response(200, text="<html><body>No scripts here</body></html>")
-    )
+def _pq_body(op, hash_value):
+    return {
+        "operationName": op,
+        "variables": {},
+        "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash_value}},
+    }
 
-    async with httpx.AsyncClient() as client:
-        discovered = await manager.auto_discover(client)
 
-    assert discovered == {}
+def test_hashes_from_request_body_single_and_batched():
+    assert hashes_from_request_body(json.dumps(_pq_body("cartEstimated", "6" * 64))) == {
+        "cartEstimated": "6" * 64
+    }
+    batch = [_pq_body("ShopNavigation", "7" * 64), _pq_body("alertEntryPoint", "8" * 64)]
+    assert hashes_from_request_body(json.dumps(batch)) == {
+        "ShopNavigation": "7" * 64,
+        "alertEntryPoint": "8" * 64,
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        "",
+        "not json",
+        json.dumps({"operationName": "q", "query": "query q { a }"}),
+        json.dumps(_pq_body("cartEstimated", "short")),
+        json.dumps([1, "x"]),
+    ],
+)
+def test_hashes_from_request_body_ignores_other_requests(body):
+    assert hashes_from_request_body(body) == {}
+
+
+class _FakeRequest:
+    def __init__(self, url, body, method="POST"):
+        self.url = url
+        self.post_data = body
+        self.method = method
+
+
+class _FakeContext:
+    def __init__(self):
+        self.handlers = []
+
+    def on(self, event, handler):
+        assert event == "request"
+        self.handlers.append(handler)
+
+    def send(self, request):
+        for handler in self.handlers:
+            handler(request)
+
+
+def test_record_and_save_hashes_from_a_browser_context(cache_file):
+    from texas_grocery_mcp.clients.graphql import PERSISTED_QUERIES
+
+    context = _FakeContext()
+    record_persisted_queries(context)
+    context.send(_FakeRequest("https://www.heb.com/graphql", json.dumps(
+        _pq_body("cartEstimated", "9" * 64))))
+    context.send(_FakeRequest("https://www.heb.com/graphql?x=1", json.dumps(
+        _pq_body("notALibraryOp", "a" * 64))))
+    context.send(_FakeRequest("https://www.heb.com/other", json.dumps(
+        _pq_body("cartItemV2", "b" * 64))))
+    context.send(_FakeRequest("https://www.heb.com/graphql", None, method="GET"))
+
+    assert save_recorded_queries(context, cache_path=cache_file) == 1
+    mgr = PersistedQueryManager(PERSISTED_QUERIES, cache_path=cache_file)
+    assert mgr.get_hash("cartEstimated") == "9" * 64
+    assert mgr.get_hash("cartItemV2") == PERSISTED_QUERIES["cartItemV2"]
+
+    # Saving again has nothing left to save
+    assert save_recorded_queries(context, cache_path=cache_file) == 0
+
+
+def test_recording_survives_a_bad_request_object(cache_file):
+    class Broken:
+        method = "POST"
+        url = "https://www.heb.com/graphql"
+
+        @property
+        def post_data(self):
+            raise RuntimeError("body unavailable")
+
+    context = _FakeContext()
+    record_persisted_queries(context)
+    context.send(Broken())
+    assert save_recorded_queries(context, cache_path=cache_file) == 0
 
 
 # ─── GraphQL Client Integration Tests ──────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-@respx.mock
-async def test_stale_hash_triggers_discovery_and_retry():
-    """When server returns PersistedQueryNotFound, client should auto-discover and retry."""
-    from unittest.mock import patch as mock_patch
+NOT_FOUND = {
+    "data": None,
+    "errors": [{"message": "PersistedQueryNotFound",
+                "extensions": {"code": "PERSISTED_QUERY_NOT_FOUND"}}],
+}
 
-    from texas_grocery_mcp.clients.graphql import HEBGraphQLClient
 
-    fresh_hash = "coffee" + "0" * 58  # 64 chars
+def _client_with_cache(cache_file):
+    from texas_grocery_mcp.clients.graphql import PERSISTED_QUERIES, HEBGraphQLClient
 
     client = HEBGraphQLClient()
-
-    # First call: server says PersistedQueryNotFound
-    not_found_response = {
-        "errors": [{"message": "PersistedQueryNotFound"}]
-    }
-
-    # Second call: success with fresh hash
-    success_response = {
-        "data": {"cartEstimated": {"items": [], "total": 0}}
-    }
-
-    call_count = [0]
-
-    def graphql_responder(request):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return Response(200, json=not_found_response)
-        return Response(200, json=success_response)
-
-    respx.post(host="www.heb.com", path="/graphql").mock(side_effect=graphql_responder)
-
-    # Mock auto_discover to return the fresh hash (discovery itself is
-    # tested separately in test_auto_discover_from_homepage)
-    async def mock_discover(_client, **kw):
-        client._pq_manager.update_hash("cartEstimated", fresh_hash)
-        return {"cartEstimated": fresh_hash}
-
-    with mock_patch.object(
-        client._pq_manager, "auto_discover", side_effect=mock_discover
-    ):
-        result = await client._execute_persisted_query(
-            "cartEstimated", {"userIsLoggedIn": True}
-        )
-
-    # Should have retried and gotten success
-    assert "cartEstimated" in result
-    assert call_count[0] >= 2  # At least 2 calls (initial + retry)
-
-    # Manager should now have the fresh hash cached
-    assert client._pq_manager.get_hash("cartEstimated") == fresh_hash
+    client._pq_manager = PersistedQueryManager(PERSISTED_QUERIES, cache_path=cache_file)
+    return client
 
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_discovery_failure_raises_clear_error():
-    """When auto-discovery fails, should raise PersistedQueryNotFoundError."""
-    from texas_grocery_mcp.clients.graphql import (
-        HEBGraphQLClient,
-        PersistedQueryNotFoundError,
-    )
+async def test_stale_hash_falls_back_to_query_text(cache_file):
+    """A stale hash is marked stale and the query text is sent instead."""
+    from texas_grocery_mcp.clients.queries import QUERY_TEXT
 
-    client = HEBGraphQLClient()
+    client = _client_with_cache(cache_file)
+    sent = []
 
-    not_found_response = {
-        "errors": [{"message": "PersistedQueryNotFound"}]
-    }
+    def responder(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if "query" in body:
+            return Response(200, json={"data": {"cartV2": {"id": "c1"}}})
+        return Response(200, json=NOT_FOUND)
 
-    # Mock: GraphQL returns not-found, homepage returns WAF block
+    respx.post(host="www.heb.com", path="/graphql").mock(side_effect=responder)
+
+    result = await client._execute_persisted_query("cartEstimated", {"userIsLoggedIn": True})
+
+    assert result == {"cartV2": {"id": "c1"}}
+    assert "extensions" in sent[0]
+    assert sent[1]["query"] == QUERY_TEXT["cartEstimated"]
+    assert sent[1]["operationName"] == "cartEstimated"
+    assert "extensions" not in sent[1]
+
+    # The stale hash is not tried again
+    sent.clear()
+    await client._execute_persisted_query("cartEstimated", {"userIsLoggedIn": True})
+    assert len(sent) == 1 and "query" in sent[0]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_query_text_uses_the_document_operation_name(cache_file):
+    """StoreSearch is sent as HEB's StorePickerSearch document."""
+    client = _client_with_cache(cache_file)
+    client._pq_manager.mark_stale("StoreSearch")
+    sent = []
+
+    def responder(request):
+        sent.append(json.loads(request.content))
+        return Response(200, json={"data": {"searchStoresByAddress": {"stores": []}}})
+
+    respx.post(host="www.heb.com", path="/graphql").mock(side_effect=responder)
+    await client._execute_persisted_query("StoreSearch", {"address": "78132", "radius": 25})
+
+    assert len(sent) == 1
+    assert sent[0]["operationName"] == "StorePickerSearch"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_malformed_hash_400_falls_back_to_query_text(cache_file):
+    """HEB answers an unreadable hash with HTTP 400 MISSING_QUERY_STRING."""
+    client = _client_with_cache(cache_file)
+    calls = []
+
+    def responder(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if "query" in body:
+            return Response(200, json={"data": {"cartV2": {"id": "c1"}}})
+        return Response(400, json={"errors": [{"message": "Must provide query string.",
+                                               "extensions": {"code": "MISSING_QUERY_STRING"}}]})
+
+    respx.post(host="www.heb.com", path="/graphql").mock(side_effect=responder)
+    result = await client._execute_persisted_query("cartEstimated", {"userIsLoggedIn": True})
+
+    assert result == {"cartV2": {"id": "c1"}}
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_query_validation_error_is_a_graphql_error(cache_file):
+    """A 400 for a rejected query raises GraphQLError, not an HTTP error."""
+    from texas_grocery_mcp.clients.graphql import GraphQLError
+
+    client = _client_with_cache(cache_file)
+    client._pq_manager.mark_stale("cartItemV2")
     respx.post(host="www.heb.com", path="/graphql").mock(
-        return_value=Response(200, json=not_found_response)
+        return_value=Response(400, json={"errors": [{"message": "missing variable `$skuId`"}]})
     )
-    respx.get(host="www.heb.com", path="/").mock(
-        return_value=Response(401, text=json.dumps({"errorCode": "15"}))
-    )
+    with pytest.raises(GraphQLError, match="skuId"):
+        await client._execute_persisted_query("cartItemV2", {"productId": "1"})
 
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stale_hash_without_query_text_raises_clear_error(cache_file):
+    from texas_grocery_mcp.clients.graphql import PersistedQueryNotFoundError
+
+    client = _client_with_cache(cache_file)
+    respx.post(host="www.heb.com", path="/graphql").mock(
+        return_value=Response(200, json=NOT_FOUND)
+    )
     with pytest.raises(PersistedQueryNotFoundError):
-        await client._execute_persisted_query(
-            "cartEstimated", {"userIsLoggedIn": True}
-        )
+        await client._execute_persisted_query("alertEntryPoint", {})
+
+
+def test_query_text_covers_the_cart_coupon_and_store_operations():
+    from texas_grocery_mcp.clients.graphql import _document_name
+    from texas_grocery_mcp.clients.queries import QUERY_TEXT
+
+    expected = {
+        "cartEstimated": "cartEstimated",
+        "cartItemV2": "cartItemV2",
+        "CouponClip": "CouponClip",
+        "StoreSearch": "StorePickerSearch",
+    }
+    for op, document in expected.items():
+        assert _document_name(QUERY_TEXT[op]) == document

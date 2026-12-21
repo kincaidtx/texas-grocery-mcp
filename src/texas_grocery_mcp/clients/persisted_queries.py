@@ -1,16 +1,20 @@
-"""Persisted query hash discovery and auto-refresh.
+"""Persisted query hashes, recorded from HEB's own pages.
 
-HEB uses Apollo Persisted Queries (APQ) with SHA-256 hashes that change
-when they deploy new frontend code. This module provides a mechanism to
-automatically discover the current hashes from HEB's JavaScript bundles
-when the hardcoded ones go stale.
+HEB's site sends GraphQL as Apollo persisted queries: a SHA-256 hash in place
+of the query text. The hashes change whenever HEB ships new frontend code, and
+the site works them out in the browser at run time, so they cannot be read
+from its JavaScript bundles.
 
-The discovery flow:
-1. Fetch HEB homepage HTML to find JS bundle URLs
-2. Fetch each JS bundle and search for 64-char hex hashes near known
-   GraphQL operation names
-3. Cache discovered hashes to disk so they persist across restarts
+The library keeps them current in two ways:
+
+1. Every browser session refresh records the hashes the site's own pages send
+   (``record_persisted_queries`` / ``save_recorded_queries``) and caches them.
+2. When a hash is unknown or stale, the client sends the query text from
+   ``queries.py`` instead. HEB's server accepts plain queries, so a stale hash
+   costs one extra request rather than a failure.
 """
+
+from __future__ import annotations
 
 import json
 import logging
@@ -19,27 +23,28 @@ import time
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 logger = logging.getLogger(__name__)
 
 # Default cache file location (next to auth.json)
 _DEFAULT_CACHE_PATH = Path.home() / ".texas-grocery-mcp" / "persisted_query_cache.json"
 
-# How long cached hashes are considered fresh (24 hours)
+# How long recorded hashes are considered fresh (24 hours)
 _CACHE_TTL_SECONDS = 86400
 
-# Regex for 64-character lowercase hex SHA-256 hashes
-_HASH_RE = re.compile(r"([a-f0-9]{64})")
+_HASH_RE = re.compile(r"[a-f0-9]{64}")
+
+
+def _valid_hash(value: Any) -> bool:
+    return isinstance(value, str) and _HASH_RE.fullmatch(value) is not None
 
 
 class PersistedQueryManager:
-    """Manages persisted query hashes with auto-discovery fallback.
+    """Hash lookup for persisted queries: recorded hashes first, then seeds.
 
-    Usage:
-        manager = PersistedQueryManager(seed_hashes=PERSISTED_QUERIES)
-        hash_val = manager.get_hash("cartEstimated")
-        # If hash is stale, manager.auto_discover(client) can refresh
+    A hash the server rejected is marked stale and not offered again until a
+    different hash is recorded for that operation. The cache file is re-read
+    when it changes, so hashes recorded by a session refresh reach a client
+    that was created earlier.
     """
 
     def __init__(
@@ -47,255 +52,173 @@ class PersistedQueryManager:
         seed_hashes: dict[str, str],
         cache_path: Path | None = None,
     ):
-        """Initialize with known/seed hashes.
-
-        Args:
-            seed_hashes: Initial hash mapping (from reverse engineering)
-            cache_path: Where to persist discovered hashes. Defaults to
-                        ~/.texas-grocery-mcp/persisted_query_cache.json
-        """
         self._seed_hashes = dict(seed_hashes)
         self._cache_path = cache_path or _DEFAULT_CACHE_PATH
         self._discovered: dict[str, str] = {}
+        self._stale: set[str] = set()
         self._last_discovery: float = 0.0
+        self._cache_mtime: float | None = None
         self._load_cache()
 
     def get_hash(self, operation_name: str) -> str | None:
-        """Get the best known hash for an operation.
-
-        Priority: discovered (fresh) > seed (hardcoded).
-
-        Args:
-            operation_name: The GraphQL operation name
-
-        Returns:
-            The SHA-256 hash, or None if unknown
-        """
-        # Discovered hashes take priority (they're fresher)
-        if operation_name in self._discovered:
-            return self._discovered[operation_name]
-        return self._seed_hashes.get(operation_name)
+        """Best known hash for an operation, or None if none is usable."""
+        self._reload_if_changed()
+        candidate = self._discovered.get(operation_name) or self._seed_hashes.get(operation_name)
+        if candidate is None or candidate in self._stale:
+            return None
+        return candidate
 
     def update_hash(self, operation_name: str, hash_value: str) -> None:
-        """Update a single discovered hash and persist to cache.
-
-        Args:
-            operation_name: The GraphQL operation name
-            hash_value: The new SHA-256 hash
-        """
-        if operation_name not in self._seed_hashes:
-            logger.debug(
-                "Ignoring hash for unknown operation %s", operation_name
-            )
-            return
-
-        old = self._discovered.get(operation_name)
-        if old != hash_value:
-            logger.info(
-                "Updating persisted query hash for %s: %s... -> %s...",
-                operation_name,
-                (old or "none")[:12],
-                hash_value[:12],
-            )
-
-        self._discovered[operation_name] = hash_value
-        self._save_cache()
+        """Record one hash and persist it."""
+        self.update_hashes({operation_name: hash_value})
 
     def update_hashes(self, hashes: dict[str, str]) -> int:
-        """Bulk update discovered hashes.
-
-        Args:
-            hashes: Mapping of operation names to hashes
+        """Record hashes for known operations and persist them.
 
         Returns:
-            Number of hashes actually updated (only known operations)
+            Number of hashes recorded (unknown operations and malformed
+            hashes are ignored).
         """
+        self._reload_if_changed()
         count = 0
         for name, value in hashes.items():
-            if name in self._seed_hashes:
-                self._discovered[name] = value
-                count += 1
+            if name not in self._seed_hashes or not _valid_hash(value):
+                continue
+            old = self._discovered.get(name)
+            if old != value:
+                logger.info(
+                    "Persisted query hash for %s: %s... -> %s...",
+                    name,
+                    (old or "none")[:12],
+                    value[:12],
+                )
+            self._discovered[name] = value
+            self._stale.discard(value)
+            count += 1
         if count:
+            self._last_discovery = time.time()
             self._save_cache()
         return count
 
+    def mark_stale(self, operation_name: str) -> None:
+        """Stop offering the operation's current hash (the server rejected it)."""
+        self._reload_if_changed()
+        current = self._discovered.get(operation_name) or self._seed_hashes.get(operation_name)
+        if current and current not in self._stale:
+            logger.info("Persisted query hash for %s is stale", operation_name)
+            self._stale.add(current)
+            self._save_cache()
+
     @property
     def all_hashes(self) -> dict[str, str]:
-        """Return the merged hash mapping (discovered overrides seed)."""
+        """The merged hash mapping (recorded overrides seed), stale ones included."""
         merged = dict(self._seed_hashes)
         merged.update(self._discovered)
         return merged
 
     def is_cache_fresh(self, max_age_seconds: int = _CACHE_TTL_SECONDS) -> bool:
-        """Check if the discovered cache is still fresh."""
+        """Whether hashes were recorded within ``max_age_seconds``."""
         if not self._discovered:
             return False
         return (time.time() - self._last_discovery) < max_age_seconds
 
-    async def auto_discover(
-        self,
-        client: httpx.AsyncClient,
-        homepage_url: str = "https://www.heb.com",
-    ) -> dict[str, str]:
-        """Discover current persisted query hashes from HEB's JS bundles.
-
-        Fetches the homepage, finds JS bundle URLs, then searches each
-        bundle for 64-char hex hashes near known operation names.
-
-        Args:
-            client: An authenticated httpx AsyncClient
-            homepage_url: HEB homepage URL
-
-        Returns:
-            Dict of {operation_name: hash} for discovered hashes
-        """
-        logger.info("Starting persisted query hash auto-discovery...")
-
-        # Step 1: Fetch homepage to find JS bundle URLs
+    def _file_mtime(self) -> float | None:
         try:
-            resp = await client.get(homepage_url)
-            resp.raise_for_status()
-        except httpx.HTTPError as e:
-            logger.warning("Failed to fetch homepage for discovery: %s", e)
-            return {}
+            return self._cache_path.stat().st_mtime
+        except OSError:
+            return None
 
-        html = resp.text
-
-        # Check for WAF block
-        if "errorCode" in html and len(html) < 2000:
-            logger.warning("WAF block detected during hash discovery")
-            return {}
-
-        # Find JS bundle URLs
-        js_urls: set[str] = set()
-        # Pattern: src="/_next/static/..."
-        for match in re.finditer(r'src="(/_next/static/[^"]+\.js)"', html):
-            js_urls.add(f"https://www.heb.com{match.group(1)}")
-        # Pattern: "/_next/static/chunks/..."
-        for match in re.finditer(r'"(/_next/static/chunks/[^"]+\.js)"', html):
-            js_urls.add(f"https://www.heb.com{match.group(1)}")
-        # Absolute URLs
-        for match in re.finditer(
-            r'"(https://www\.heb\.com/_next/static/[^"]+\.js)"', html
-        ):
-            js_urls.add(match.group(1))
-
-        logger.info("Found %d JS bundles to scan", len(js_urls))
-
-        if not js_urls:
-            logger.warning("No JS bundles found in homepage HTML")
-            return {}
-
-        # Step 2: Scan each JS bundle for hashes
-        discovered: dict[str, str] = {}
-        known_ops = set(self._seed_hashes.keys())
-
-        for url in sorted(js_urls):
-            try:
-                resp = await client.get(
-                    url, headers={"Accept": "*/*", "Referer": homepage_url}
-                )
-                if resp.status_code != 200:
-                    continue
-
-                content = resp.text
-                self._scan_bundle(content, known_ops, discovered)
-
-                if len(discovered) >= len(known_ops):
-                    break  # Found all operations
-
-            except httpx.HTTPError:
-                continue
-
-        # Step 3: Update internal state
-        if discovered:
-            self.update_hashes(discovered)
-            self._last_discovery = time.time()
-            logger.info(
-                "Auto-discovered %d/%d persisted query hashes",
-                len(discovered),
-                len(known_ops),
-            )
-
-        return discovered
-
-    def _scan_bundle(
-        self,
-        content: str,
-        known_ops: set[str],
-        discovered: dict[str, str],
-    ) -> None:
-        """Scan a JS bundle content for operation→hash pairs.
-
-        Looks for 64-char hex hashes and checks nearby text for known
-        GraphQL operation names.
-
-        Args:
-            content: JS bundle text content
-            known_ops: Set of known operation names to look for
-            discovered: Dict to populate with findings
-        """
-        # Find all 64-char hex hashes and check context for operation names
-        for match in _HASH_RE.finditer(content):
-            the_hash = match.group(1)
-
-            # Skip if it's clearly not a query hash (all zeros, etc.)
-            if the_hash == "0" * 64:
-                continue
-
-            # Look at surrounding context (±200 chars)
-            start = max(0, match.start() - 200)
-            end = min(len(content), match.end() + 200)
-            context = content[start:end]
-
-            for op in known_ops:
-                if op in context and op not in discovered:
-                    discovered[op] = the_hash
-                    logger.info("Discovered hash for %s: %s...", op, the_hash[:16])
-
-        # Also try the reverse: find operation names and look for nearby hashes
-        for op in known_ops:
-            if op in discovered:
-                continue
-            for match in re.finditer(re.escape(op), content):
-                # Look in a window after the operation name
-                window = content[match.start():match.start() + 300]
-                hash_match = _HASH_RE.search(window)
-                if hash_match and hash_match.group(1) != "0" * 64:
-                    discovered[op] = hash_match.group(1)
-                    logger.info(
-                        "Discovered hash for %s (forward): %s...",
-                        op,
-                        hash_match.group(1)[:16],
-                    )
-                    break
+    def _reload_if_changed(self) -> None:
+        if self._file_mtime() != self._cache_mtime:
+            self._load_cache()
 
     def _load_cache(self) -> None:
-        """Load discovered hashes from disk cache."""
+        self._cache_mtime = self._file_mtime()
+        if self._cache_mtime is None:
+            return
         try:
-            if self._cache_path.exists():
-                data = json.loads(self._cache_path.read_text())
-                self._discovered = data.get("hashes", {})
-                self._last_discovery = data.get("last_discovery", 0.0)
-                logger.info(
-                    "Loaded %d cached persisted query hashes",
-                    len(self._discovered),
-                )
+            data = json.loads(self._cache_path.read_text())
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Failed to load hash cache: %s", e)
+            return
+        if not isinstance(data, dict):
+            return
+        hashes = data.get("hashes") or {}
+        self._discovered = {
+            k: v for k, v in hashes.items() if isinstance(k, str) and _valid_hash(v)
+        }
+        self._stale = {h for h in data.get("stale") or [] if _valid_hash(h)}
+        self._last_discovery = float(data.get("last_discovery") or 0.0)
 
     def _save_cache(self) -> None:
-        """Persist discovered hashes to disk."""
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             self._cache_path.write_text(
                 json.dumps(
                     {
                         "hashes": self._discovered,
+                        "stale": sorted(self._stale),
                         "last_discovery": self._last_discovery,
                     },
                     indent=2,
                 )
             )
+            self._cache_mtime = self._file_mtime()
         except OSError as e:
             logger.warning("Failed to save hash cache: %s", e)
+
+
+# ─── Recording hashes from a browser session ──────────────────────────────────
+
+_recorded: dict[int, dict[str, str]] = {}
+
+
+def hashes_from_request_body(body: str | None) -> dict[str, str]:
+    """Operation name → hash for each persisted query in a GraphQL POST body."""
+    if not body:
+        return {}
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    found: dict[str, str] = {}
+    for item in data if isinstance(data, list) else [data]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("operationName")
+        ext = item.get("extensions")
+        pq = ext.get("persistedQuery") if isinstance(ext, dict) else None
+        value = pq.get("sha256Hash") if isinstance(pq, dict) else None
+        if isinstance(name, str) and _valid_hash(value):
+            found[name] = value
+    return found
+
+
+def record_persisted_queries(context: Any) -> None:
+    """Record the persisted query hashes a Playwright browser context sends.
+
+    Call ``save_recorded_queries(context)`` once the pages have loaded.
+    """
+    found = _recorded.setdefault(id(context), {})
+
+    def on_request(request: Any) -> None:
+        try:
+            if request.method != "POST" or not request.url.split("?")[0].endswith("/graphql"):
+                return
+            found.update(hashes_from_request_body(request.post_data))
+        except Exception:  # never let recording break a session refresh
+            logger.debug("Could not read a GraphQL request", exc_info=True)
+
+    context.on("request", on_request)
+
+
+def save_recorded_queries(context: Any, cache_path: Path | None = None) -> int:
+    """Cache the hashes recorded for ``context``; returns how many were saved."""
+    found = _recorded.pop(id(context), {})
+    if not found:
+        return 0
+    from texas_grocery_mcp.clients.graphql import PERSISTED_QUERIES
+
+    count = PersistedQueryManager(PERSISTED_QUERIES, cache_path).update_hashes(found)
+    logger.info("Recorded %d persisted query hash(es) from the browser session", count)
+    return count

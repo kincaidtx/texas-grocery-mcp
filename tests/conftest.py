@@ -40,3 +40,13 @@ def pytest_addoption(parser):
         default=False,
         help="Run integration tests (requires authenticated session)",
     )
+
+
+@pytest.fixture(autouse=True)
+def isolate_query_cache(tmp_path, monkeypatch):
+    """Keep tests away from the real ~/.texas-grocery-mcp hash cache."""
+    from texas_grocery_mcp.clients import persisted_queries
+
+    monkeypatch.setattr(
+        persisted_queries, "_DEFAULT_CACHE_PATH", tmp_path / "persisted_query_cache.json"
+    )
